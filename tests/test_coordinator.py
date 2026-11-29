@@ -700,3 +700,160 @@ async def test_unparseable_stream_timestamp_does_not_break_poll(hass, aioclient_
     assert coord.last_update_success
     assert coord.data["stat_bat_charge"] == 10.0
     await coord.async_shutdown()
+
+
+# -------------------- Netzenergie aus dem Netzzähler --------------------
+
+GRID_METER_META = {"_id": "sm1", "type": "smartmeter", "deviceKey": "Fronius TCP SM"}
+
+
+def _mock_cloud(aioclient_mock, stream: dict, devices: list) -> None:
+    aioclient_mock.clear_requests()
+    aioclient_mock.post(LOGIN_URL, json=LOGIN_RESPONSE)
+    aioclient_mock.get(CLOUD_DEVICES_URL, json=devices)
+    aioclient_mock.get(STREAM_URL, json=stream)
+    aioclient_mock.get(STATS_URL, json=EMPTY_STATS)
+
+
+def _grid_stream(ts: str, i_w: float, i_total: float | None, e_total: float | None = 0.0,
+                 dev_id: str = "sm1") -> dict:
+    dev: dict = {"_id": dev_id}
+    if i_total is not None:
+        dev["iWhTotal"] = i_total
+    if e_total is not None:
+        dev["eWhTotal"] = e_total
+    return {"t": ts, "iv": 10, "iW": i_w, "eW": 0, "devices": [dev]}
+
+
+async def test_grid_energy_from_meter_counts_gap(hass, aioclient_mock):
+    """Mit genau einem Netzzähler zählen Netzbezug/-einspeisung auch eine Lücke
+    mit, in der nicht gepollt wurde (Neustart, Cloud-Ausfall)."""
+    await hass.config.async_set_time_zone("UTC")
+    entry = _cloud_entry(hass)
+
+    with freeze_time("2026-08-01 10:00:00+00:00") as frozen:
+        coord = SmartEmsCoordinator(hass, entry)
+        _mock_cloud(aioclient_mock, _grid_stream("2026-08-01T10:00:00Z", 1200, 5_000_000, 1_000_000),
+                    [GRID_METER_META])
+        await coord.async_refresh()
+        assert coord.data["stat_grid_import"] == 0.0
+
+        _mock_cloud(aioclient_mock, _grid_stream("2026-08-01T10:00:10Z", 1200, 5_000_004, 1_000_000),
+                    [GRID_METER_META])
+        frozen.tick(delta=timedelta(seconds=10))
+        await coord.async_refresh()
+        assert coord.data["stat_grid_import"] == 4.0
+
+        # 5 min Lücke: Integration über die Zeit lässt sie aus, der Zähler nicht
+        _mock_cloud(aioclient_mock, _grid_stream("2026-08-01T10:05:10Z", 1200, 5_000_104, 1_000_002),
+                    [GRID_METER_META])
+        frozen.tick(delta=timedelta(minutes=5))
+        await coord.async_refresh()
+        assert coord.data["stat_grid_import"] == 104.0
+        assert coord.data["stat_grid_export"] == 2.0
+        await coord.async_shutdown()
+
+
+async def test_grid_energy_ambiguous_meters_fall_back_to_integration(hass, aioclient_mock):
+    """Zwei Geräte vom Typ smartmeter → unklar, welcher am Netz sitzt → Integration."""
+    await hass.config.async_set_time_zone("UTC")
+    entry = _cloud_entry(hass)
+    metas = [GRID_METER_META, {"_id": "sm2", "type": "smartmeter"}]
+
+    with freeze_time("2026-08-01 10:00:00+00:00") as frozen:
+        coord = SmartEmsCoordinator(hass, entry)
+        _mock_cloud(aioclient_mock, _grid_stream("2026-08-01T10:00:00Z", 1200, 5_000_000), metas)
+        await coord.async_refresh()
+        _mock_cloud(aioclient_mock, _grid_stream("2026-08-01T10:00:30Z", 1200, 5_000_500), metas)
+        frozen.tick(delta=timedelta(seconds=30))
+        await coord.async_refresh()
+        assert coord.data["stat_grid_import"] == pytest.approx(10.0)  # 1200 W * 30 s
+        await coord.async_shutdown()
+
+
+async def test_grid_energy_negative_meter_total_falls_back_per_direction(hass, aioclient_mock):
+    """Meldet der Zähler eine Richtung nicht (Zählerstand -1), gilt dafür die Integration."""
+    await hass.config.async_set_time_zone("UTC")
+    entry = _cloud_entry(hass)
+
+    def stream(ts, i_total):
+        s = _grid_stream(ts, 0, i_total, -1)
+        s["eW"] = 3600
+        return s
+
+    with freeze_time("2026-08-01 10:00:00+00:00") as frozen:
+        coord = SmartEmsCoordinator(hass, entry)
+        _mock_cloud(aioclient_mock, stream("2026-08-01T10:00:00Z", 5_000_000), [GRID_METER_META])
+        await coord.async_refresh()
+        _mock_cloud(aioclient_mock, stream("2026-08-01T10:00:10Z", 5_000_003), [GRID_METER_META])
+        frozen.tick(delta=timedelta(seconds=10))
+        await coord.async_refresh()
+        assert coord.data["stat_grid_import"] == 3.0  # Zähler
+        assert coord.data["stat_grid_export"] == pytest.approx(10.0)  # 3600 W * 10 s
+        await coord.async_shutdown()
+
+
+async def test_grid_energy_never_drops_when_source_switches(hass, aioclient_mock, hass_storage):
+    """Update mitten am Tag: Der integrierte Wert ist schon höher als der Tageswert
+    des Zählers → die Ausgabe bleibt stehen, bis der Zähler aufholt (kein Fall,
+    den total_increasing als Reset werten würde)."""
+    await hass.config.async_set_time_zone("UTC")
+    entry = _cloud_entry(hass)
+    key = f"{DOMAIN}.{entry.entry_id}_daily"
+    hass_storage[key] = {
+        "version": 1,
+        "key": key,
+        "data": {"cloud_grid_day": "2026-08-01", "cloud_grid_import_wh": 500.0,
+                 "cloud_grid_export_wh": 0.0},
+    }
+
+    with freeze_time("2026-08-01 10:00:00+00:00") as frozen:
+        coord = SmartEmsCoordinator(hass, entry)
+        _mock_cloud(aioclient_mock, _grid_stream("2026-08-01T10:00:00Z", 0, 5_000_000), [GRID_METER_META])
+        await coord.async_refresh()
+        assert coord.data["stat_grid_import"] == 500.0
+
+        _mock_cloud(aioclient_mock, _grid_stream("2026-08-01T10:00:10Z", 0, 5_000_300), [GRID_METER_META])
+        frozen.tick(delta=timedelta(seconds=10))
+        await coord.async_refresh()
+        assert coord.data["stat_grid_import"] == 500.0  # Zähler erst bei 300
+
+        _mock_cloud(aioclient_mock, _grid_stream("2026-08-01T10:01:10Z", 0, 5_000_700), [GRID_METER_META])
+        frozen.tick(delta=timedelta(minutes=1))
+        await coord.async_refresh()
+        assert coord.data["stat_grid_import"] == 700.0
+        await coord.async_shutdown()
+
+
+async def test_grid_meter_remembered_when_metadata_unavailable(hass, aioclient_mock, hass_storage):
+    """Scheitert das Laden der Geräteliste nach einem Neustart, gilt der zuletzt
+    erkannte Netzzähler weiter (sonst Quellwechsel mitten am Tag)."""
+    await hass.config.async_set_time_zone("UTC")
+    entry = _cloud_entry(hass)
+    key = f"{DOMAIN}.{entry.entry_id}_daily"
+    base = 1785578400.0  # 2026-08-01 10:00:00 UTC
+    hass_storage[key] = {
+        "version": 1,
+        "key": key,
+        "data": {
+            "grid_meter": "sm1",
+            "dev_day": "2026-08-01",
+            "dev_t": base,
+            "dev_daily": {
+                "sm1:iWhTotal": {"total": 5_000_000.0, "today": 2000.0, "t": base},
+                "sm1:eWhTotal": {"total": 1_000_000.0, "today": 0.0, "t": base},
+            },
+        },
+    }
+
+    with freeze_time("2026-08-01 10:10:00+00:00"):
+        coord = SmartEmsCoordinator(hass, entry)
+        aioclient_mock.clear_requests()
+        aioclient_mock.post(LOGIN_URL, json=LOGIN_RESPONSE)
+        aioclient_mock.get(CLOUD_DEVICES_URL, status=500)
+        aioclient_mock.get(STREAM_URL, json=_grid_stream("2026-08-01T10:10:00Z", 0, 5_000_150, 1_000_000))
+        aioclient_mock.get(STATS_URL, json=EMPTY_STATS)
+        await coord.async_refresh()
+        assert coord.device_meta == {}
+        assert coord.data["stat_grid_import"] == 2150.0
+        await coord.async_shutdown()
