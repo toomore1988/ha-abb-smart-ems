@@ -74,6 +74,12 @@ DEVICE_MAX_POWER_W = 50_000.0
 # einer langen Lücke wirkungslos.
 DEVICE_MAX_GAP_S = 6 * 3600
 
+# Gerätetyp des Netzzählers in /v3/users/{abbId}/devices. Unterzähler haben
+# einen eigenen Typ ("submeter"). Dessen kumulative Zählerstände iWhTotal/eWhTotal
+# kennen auch Zeiten, in denen HA nicht lief — anders als die Integration von
+# iW/eW über die Zeit, die solche Lücken auslassen muss.
+GRID_METER_TYPE = "smartmeter"
+
 # Alle laut Swagger (BatteryModeAndSettingsSchema) gültigen Felder des
 # PUT /v2/control/battery/{sensorId}. Das Schema hat kein required-Feld, aber
 # Defaults auf fast allen Feldern; fehlende Keys werden serverseitig mit dem
@@ -250,6 +256,11 @@ class SmartEmsCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._dev_day: str = ""
         self._dev_t: float = 0.0
 
+        # Netzenergie aus dem Netzzähler (siehe _grid_daily_output): erkannter
+        # Zähler und zuletzt ausgegebene Tageswerte (die Ausgabe fällt nie)
+        self._grid_meter: str | None = None
+        self._grid_out: dict[str, Any] = {}
+
         # Persistenz der Tageszähler (Neustart/Reload mitten am Tag)
         self._store = daily_store(hass, entry.entry_id)
         self._store_loaded = False
@@ -357,6 +368,18 @@ class SmartEmsCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 except (TypeError, ValueError):
                     continue
             self._dev_daily = daily
+        grid_meter = stored.get("grid_meter")
+        self._grid_meter = str(grid_meter) if grid_meter else None
+        grid_out = stored.get("grid_out")
+        if isinstance(grid_out, dict) and grid_out.get("day") == today:
+            try:
+                self._grid_out = {
+                    "day": today,
+                    "import": float(grid_out.get("import") or 0.0),
+                    "export": float(grid_out.get("export") or 0.0),
+                }
+            except (TypeError, ValueError):
+                self._grid_out = {}
 
     def _daily_state(self) -> dict[str, Any]:
         return {
@@ -375,6 +398,8 @@ class SmartEmsCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "dev_day": self._dev_day,
             "dev_daily": self._dev_daily,
             "dev_t": self._dev_t,
+            "grid_meter": self._grid_meter,
+            "grid_out": self._grid_out,
         }
 
     async def _async_persist_daily(self) -> None:
@@ -401,6 +426,64 @@ class SmartEmsCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         await super().async_shutdown()
         if self._store_loaded:
             await self._store.async_save(self._daily_state())
+
+    # -------------------- Netzenergie aus dem Netzzähler --------------------
+
+    def _grid_meter_id(self) -> str | None:
+        """ID des Netzzählers, wenn die Anlage genau einen hat.
+
+        Bei keinem oder mehreren Geräten vom Typ GRID_METER_TYPE ist unklar,
+        welcher am Netzanschluss sitzt — dann None (Integration über die Zeit).
+        Sind die Metadaten (noch) nicht geladen, gilt der zuletzt erkannte Zähler.
+        """
+        if not self.device_meta:
+            return self._grid_meter
+        ids = [
+            dev_id
+            for dev_id, meta in self.device_meta.items()
+            if str(meta.get("type") or "").lower() == GRID_METER_TYPE
+        ]
+        meter_id = ids[0] if len(ids) == 1 else None
+        if meter_id != self._grid_meter:
+            _LOGGER.debug("Grid meter for daily grid energy: %s", meter_id)
+            self._grid_meter = meter_id
+        return meter_id
+
+    def _grid_daily_output(
+        self, today: str, integrated_import: float, integrated_export: float
+    ) -> tuple[float, float]:
+        """Tageswerte für Netzbezug/-einspeisung.
+
+        Bevorzugt die aus dem Netzzähler abgeleiteten Tageswerte (iWhToday/
+        eWhToday, siehe _apply_device_daily): Sie zählen auch Zeiten mit, in
+        denen HA nicht lief. Fehlt der Zähler oder ein Zählerstand (negativ =
+        Gerät misst das nicht), gilt je Richtung der integrierte Wert.
+
+        Die Ausgabe fällt innerhalb eines Tages nie: Beim Wechsel der Quelle
+        (Update mitten am Tag, Zähler erst später erkannt) könnte der neue Wert
+        etwas unter dem alten liegen — total_increasing würde das als
+        Zählerreset werten und den Tag doppelt zählen.
+        """
+        values = [integrated_import, integrated_export]
+        meter_id = self._grid_meter_id()
+        if meter_id:
+            for idx, src in enumerate(("iWhTotal", "eWhTotal")):
+                state = self._dev_daily.get(f"{meter_id}:{src}")
+                total = None if state is None else state.get("total")
+                if total is not None and total >= 0:
+                    values[idx] = float(state.get("today") or 0.0)
+        if self._grid_out.get("day") != today:
+            # Erster Poll des Tages oder nach dem Update auf diese Version: Bis
+            # hierher galt der integrierte Wert — der ist die Untergrenze.
+            self._grid_out = {
+                "day": today,
+                "import": integrated_import,
+                "export": integrated_export,
+            }
+        imp = max(values[0], float(self._grid_out.get("import") or 0.0))
+        exp = max(values[1], float(self._grid_out.get("export") or 0.0))
+        self._grid_out.update({"import": imp, "export": exp})
+        return imp, exp
 
     # -------------------- Batterie-Tageszähler --------------------
 
@@ -762,8 +845,9 @@ class SmartEmsCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 else:
                     data["stat_self_consumption_rate"] = self._stats_data.get("selfConsumptionRate")
                     data["stat_autarchy_degree"] = self._stats_data.get("autarchyDegree")
-                data["stat_grid_import"] = self._cloud_grid_import_wh
-                data["stat_grid_export"] = self._cloud_grid_export_wh
+                data["stat_grid_import"], data["stat_grid_export"] = self._grid_daily_output(
+                    today, self._cloud_grid_import_wh, self._cloud_grid_export_wh
+                )
             else:
                 # Lokal: pW/cW/iW/eW (W) über die Zeit integrieren → Wh-Tageszähler
                 now_t = time.time()
@@ -797,8 +881,9 @@ class SmartEmsCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 data["stat_consumption"] = self._local_consumption_wh
                 _self_consumption = max(0.0, self._local_production_wh - self._local_grid_export_wh)
                 data["stat_self_consumption"] = _self_consumption
-                data["stat_grid_import"] = self._local_grid_import_wh
-                data["stat_grid_export"] = self._local_grid_export_wh
+                data["stat_grid_import"], data["stat_grid_export"] = self._grid_daily_output(
+                    today, self._local_grid_import_wh, self._local_grid_export_wh
+                )
                 if self._local_consumption_wh < 10:  # Tagesübergang: Prozentwerte noch nicht aussagekräftig
                     data["stat_self_consumption_rate"] = None
                     data["stat_autarchy_degree"] = None

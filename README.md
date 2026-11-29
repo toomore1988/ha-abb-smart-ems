@@ -209,7 +209,7 @@ Rohwerte des letzten Stream-Intervalls (≈ 10 s). Für Dashboards ungeeignet, d
 
 #### Tages-Energie und Statistiken
 
-Klasse `total_increasing` — direkt im Energie-Dashboard verwendbar. Im Cloud-Modus kommen Erzeugung, Verbrauch und Eigenverbrauch aus `/v1/statistics/gateways/{abbId}` (alle 5 Minuten); Netzbezug und -einspeisung werden aus den Leistungswerten integriert, Batterie-Energie aus den Intervallwerten summiert.
+Klasse `total_increasing` — direkt im Energie-Dashboard verwendbar. Im Cloud-Modus kommen Erzeugung, Verbrauch und Eigenverbrauch aus `/v1/statistics/gateways/{abbId}` (alle 5 Minuten); Netzbezug und -einspeisung kommen aus den Zählerständen des Netzzählers (Gerätetyp `smartmeter`), wenn die Anlage genau einen hat — so zählen auch Zeiten mit, in denen Home Assistant nicht lief. Ohne eindeutigen Netzzähler werden sie aus den Leistungswerten integriert. Batterie-Energie wird aus den Intervallwerten summiert.
 
 | Entität | Einheit | Beschreibung |
 |---|---|---|
