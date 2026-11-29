@@ -511,3 +511,192 @@ async def test_device_daily_energy_survives_prolonged_zero_outage(hass, aioclien
         frozen.tick(delta=timedelta(seconds=10))
         await coord.async_refresh()
         assert coord.data["devices"][0]["iWhToday"] == 360.0
+
+
+# -------------------- Issue #3 --------------------
+
+
+def _bat_point(ts: str, bc_wh: float, iv: int = 10) -> dict:
+    return {"t": ts, "iv": iv, "bcWh": bc_wh, "bdWh": 0.0}
+
+
+def _stored_daily(hass_storage, entry) -> dict | None:
+    stored = hass_storage.get(f"{DOMAIN}.{entry.entry_id}_daily")
+    return None if stored is None else stored["data"]
+
+
+async def test_daily_counters_saved_periodically_despite_frequent_polls(
+    hass, aioclient_mock, hass_storage
+):
+    """Polls alle 10 s dürfen das Speichern nicht endlos aufschieben (Issue #3)."""
+    await hass.config.async_set_time_zone("UTC")
+    entry = _local_entry(hass)
+
+    with freeze_time("2026-08-01 10:00:00+00:00") as frozen:
+        coord = SmartEmsCoordinator(hass, entry)
+        charge = 0.0
+        for i in range(8):  # 0 … 70 s
+            _mock_point(aioclient_mock, _bat_point(f"2026-08-01T10:{i // 6:02d}:{i % 6 * 10:02d}Z", 5.0))
+            await coord.async_refresh()
+            await hass.async_block_till_done()
+            charge += 5.0
+            if i == 0:
+                # Erster Poll schreibt sofort
+                assert _stored_daily(hass_storage, entry)["bat_charge_wh"] == 5.0
+            elif i < 6:
+                # Dazwischen nur vorgemerkt, nicht geschrieben
+                assert _stored_daily(hass_storage, entry)["bat_charge_wh"] == 5.0
+            frozen.tick(delta=timedelta(seconds=10))
+
+        # Nach 60 s wurde trotz laufender Polls geschrieben
+        # (Poll bei 60 s ist der siebte → 7 × 5 Wh)
+        assert _stored_daily(hass_storage, entry)["bat_charge_wh"] == 35.0
+        assert coord.data["stat_bat_charge"] == charge
+
+        await coord.async_shutdown()
+
+
+async def test_shutdown_flushes_daily_counters(hass, aioclient_mock, hass_storage):
+    """Entladen (Reload/Optionen) schreibt den letzten Stand sofort."""
+    await hass.config.async_set_time_zone("UTC")
+    entry = _local_entry(hass)
+
+    with freeze_time("2026-08-01 10:00:00+00:00") as frozen:
+        coord = SmartEmsCoordinator(hass, entry)
+        _mock_point(aioclient_mock, _bat_point("2026-08-01T10:00:00Z", 5.0))
+        await coord.async_refresh()
+        _mock_point(aioclient_mock, _bat_point("2026-08-01T10:00:10Z", 5.0))
+        frozen.tick(delta=timedelta(seconds=10))
+        await coord.async_refresh()
+        assert _stored_daily(hass_storage, entry)["bat_charge_wh"] == 5.0
+
+        await coord.async_shutdown()
+        await hass.async_block_till_done()
+        assert _stored_daily(hass_storage, entry)["bat_charge_wh"] == 10.0
+
+
+async def test_shutdown_without_restored_store_does_not_overwrite(hass, hass_storage):
+    """Ist der Speicher nie geladen worden (Setup gescheitert), nichts überschreiben."""
+    entry = _local_entry(hass)
+    key = f"{DOMAIN}.{entry.entry_id}_daily"
+    hass_storage[key] = {"version": 1, "key": key, "data": {"bat_charge_wh": 1234.0}}
+
+    coord = SmartEmsCoordinator(hass, entry)
+    await coord.async_shutdown()
+    await hass.async_block_till_done()
+    assert hass_storage[key]["data"] == {"bat_charge_wh": 1234.0}
+
+
+async def test_battery_daily_scales_to_real_point_spacing(hass, aioclient_mock):
+    """Stream-Punkte alle 15 s mit iv=10 → bcWh auf 15 s hochrechnen (Issue #3)."""
+    await hass.config.async_set_time_zone("UTC")
+    entry = _local_entry(hass)
+
+    with freeze_time("2026-08-01 10:00:00+00:00") as frozen:
+        coord = SmartEmsCoordinator(hass, entry)
+        _mock_point(aioclient_mock, _bat_point("2026-08-01T10:00:00Z", 10.0))
+        await coord.async_refresh()
+        assert coord.data["stat_bat_charge"] == 10.0
+
+        for ts in ("10:00:15", "10:00:30", "10:00:45"):
+            _mock_point(aioclient_mock, _bat_point(f"2026-08-01T{ts}Z", 10.0))
+            frozen.tick(delta=timedelta(seconds=15))
+            await coord.async_refresh()
+        assert coord.data["stat_bat_charge"] == pytest.approx(10.0 + 3 * 15.0)
+
+        # Verpasster Punkt (20 s Abstand bei iv=10) → doppelt zählen
+        _mock_point(aioclient_mock, _bat_point("2026-08-01T10:01:05Z", 10.0))
+        frozen.tick(delta=timedelta(seconds=20))
+        await coord.async_refresh()
+        assert coord.data["stat_bat_charge"] == pytest.approx(55.0 + 20.0)
+
+
+async def test_battery_daily_does_not_extrapolate_over_outage(hass, aioclient_mock):
+    """Lange Lücke (Ausfall/Neustart) → Punkt zählt einfach, keine Hochrechnung;
+    ein älterer Punkt als der vorige zählt gar nicht."""
+    await hass.config.async_set_time_zone("UTC")
+    entry = _local_entry(hass)
+
+    with freeze_time("2026-08-01 10:00:00+00:00") as frozen:
+        coord = SmartEmsCoordinator(hass, entry)
+        _mock_point(aioclient_mock, _bat_point("2026-08-01T10:00:00Z", 10.0))
+        await coord.async_refresh()
+
+        _mock_point(aioclient_mock, _bat_point("2026-08-01T10:10:00Z", 10.0))
+        frozen.tick(delta=timedelta(minutes=10))
+        await coord.async_refresh()
+        assert coord.data["stat_bat_charge"] == 20.0
+
+        _mock_point(aioclient_mock, _bat_point("2026-08-01T10:09:50Z", 10.0))
+        frozen.tick(delta=timedelta(seconds=10))
+        await coord.async_refresh()
+        assert coord.data["stat_bat_charge"] == 20.0
+
+
+async def test_device_daily_counts_coarse_kwh_steps(hass, aioclient_mock):
+    """Zähler in 1-kWh-Schritten (ABB B23 via KNX) → Schritte zählen mit, weil die
+    Zeit seit der letzten Zähleränderung zählt, nicht seit dem letzten Poll (Issue #3)."""
+    await hass.config.async_set_time_zone("UTC")
+    entry = _local_entry(hass)
+
+    with freeze_time("2026-08-01 10:00:00+00:00") as frozen:
+        coord = SmartEmsCoordinator(hass, entry)
+        _mock_point(aioclient_mock, _point_with_device("2026-08-01T10:00:00Z", 10_000.0, 0.0))
+        await coord.async_refresh()
+
+        total = 10_000.0
+        for step in range(3):  # alle 3 min ein 1-kWh-Schritt (≈ 20 kW wäre zu viel, 2 kW real)
+            for _ in range(17):
+                frozen.tick(delta=timedelta(seconds=10))
+                _mock_point(aioclient_mock, _point_with_device("2026-08-01T10:00:00Z", total, 0.0))
+                await coord.async_refresh()
+            total += 1000.0
+            frozen.tick(delta=timedelta(seconds=10))
+            _mock_point(aioclient_mock, _point_with_device("2026-08-01T10:00:00Z", total, 0.0))
+            await coord.async_refresh()
+            assert coord.data["devices"][0]["iWhToday"] == 1000.0 * (step + 1)
+
+
+async def test_device_daily_restores_change_time_after_restart(hass, aioclient_mock, hass_storage):
+    """Die Zeit der letzten Zähleränderung überlebt den Neustart; alte Speicherstände
+    ohne "t" fallen auf den letzten Poll vor dem Neustart zurück."""
+    await hass.config.async_set_time_zone("UTC")
+    entry = _local_entry(hass)
+    key = f"{DOMAIN}.{entry.entry_id}_daily"
+    base = 1785578400.0  # 2026-08-01 10:00:00 UTC
+    hass_storage[key] = {
+        "version": 1,
+        "key": key,
+        "data": {
+            "dev_day": "2026-08-01",
+            "dev_t": base + 170,
+            "dev_daily": {
+                # neu: letzte Änderung vor 3 min
+                "dev1:iWhTotal": {"total": 10_000.0, "today": 2000.0, "t": base},
+                # alt: ohne "t" → Bezug ist dev_t (10 s vor dem Neustart-Poll)
+                "dev1:eWhTotal": {"total": 5_000.0, "today": 0.0},
+            },
+        },
+    }
+
+    with freeze_time("2026-08-01 10:03:00+00:00"):
+        coord = SmartEmsCoordinator(hass, entry)
+        _mock_point(aioclient_mock, _point_with_device("2026-08-01T10:03:00Z", 11_000.0, 6_000.0))
+        await coord.async_refresh()
+        dev = coord.data["devices"][0]
+        assert dev["iWhToday"] == 3000.0  # 1 kWh in 3 min → plausibel
+        assert dev["eWhToday"] == 0.0  # 1 kWh in ≤30 s → verworfen
+        await coord.async_shutdown()
+
+
+async def test_unparseable_stream_timestamp_does_not_break_poll(hass, aioclient_mock):
+    """Ein ungültiger Zeitstempel t darf den Poll nicht scheitern lassen."""
+    entry = _local_entry(hass)
+    coord = SmartEmsCoordinator(hass, entry)
+    _mock_point(aioclient_mock, _bat_point("2026-08-01T10:00:00Z", 5.0))
+    await coord.async_refresh()
+    _mock_point(aioclient_mock, _bat_point("2026-08-01T10:00:60Z", 5.0))
+    await coord.async_refresh()
+    assert coord.last_update_success
+    assert coord.data["stat_bat_charge"] == 10.0
+    await coord.async_shutdown()

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import logging
 import time
-from datetime import timedelta
+from datetime import UTC, timedelta
 from typing import Any, NoReturn
 
 from homeassistant.config_entries import ConfigEntry
@@ -48,7 +48,10 @@ STATS_TTL = 300  # Sekunden
 
 # Persistenz der Tageszähler (überleben Neustart/Reload)
 STORAGE_VERSION = 1
-STORAGE_SAVE_DELAY = 60  # Sekunden
+# Spätestens nach dieser Zeit werden die Tageszähler auf Platte geschrieben.
+# Nicht allein über Store.async_delay_save lösen: das verschiebt den Termin bei
+# jedem Aufruf neu, bei 10-s-Polls käme es nie zum Schreiben (Issue #3).
+STORAGE_SAVE_INTERVAL = 60  # Sekunden
 
 # Geräte-Tageszähler: der Stream liefert unter iWhTotal/eWhTotal kumulative
 # Zählerstände, keine Tageswerte. Daraus werden Tageswerte abgeleitet, die um
@@ -117,6 +120,26 @@ BATTERY_PUT_OPTIONAL_FIELDS = frozenset({
     "mpcUpperSocLimit",
     "mpcChargingFromGrid",
 })
+
+
+def _parse_stream_ts(value: Any) -> float | None:
+    """Stream-Timestamp t (ISO-String oder Epoch in s/ms) in Epoch-Sekunden."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        ts = float(value)
+        return ts / 1000 if ts > 1e11 else ts
+    if isinstance(value, str):
+        try:
+            parsed = dt_util.parse_datetime(value)
+        except ValueError:  # z. B. Sekunde 60 — lieber ignorieren als den Poll abbrechen
+            return None
+        if parsed is None:
+            return None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=UTC)
+        return parsed.timestamp()
+    return None
 
 
 def daily_store(hass: HomeAssistant, entry_id: str) -> Store[dict[str, Any]]:
@@ -230,6 +253,7 @@ class SmartEmsCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # Persistenz der Tageszähler (Neustart/Reload mitten am Tag)
         self._store = daily_store(hass, entry.entry_id)
         self._store_loaded = False
+        self._store_saved_t: float = 0.0  # time.time() des letzten direkten Schreibens
 
     @property
     def site_id(self) -> str:
@@ -307,23 +331,32 @@ class SmartEmsCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._bat_last_t = stored.get("bat_last_t")
         if stored.get("dev_day") == today:
             self._dev_day = today
+            try:
+                self._dev_t = float(stored.get("dev_t") or 0.0)
+            except (TypeError, ValueError):
+                self._dev_t = 0.0
             daily: dict[str, dict[str, float | None]] = {}
             for key, value in (stored.get("dev_daily") or {}).items():
                 if not isinstance(value, dict):
                     continue
                 try:
                     total = value.get("total")
+                    if "t" in value:
+                        changed_t = value.get("t")
+                        changed_t = None if changed_t is None else float(changed_t)
+                    else:
+                        # Ältere Speicherstände ohne "t": der letzte Poll vor dem
+                        # Neustart liegt nicht vor der letzten Zähleränderung —
+                        # als Bezugszeit also eine sichere (strengere) Wahl.
+                        changed_t = self._dev_t or None
                     daily[str(key)] = {
                         "total": None if total is None else float(total),
                         "today": float(value.get("today", 0.0)),
+                        "t": changed_t,
                     }
                 except (TypeError, ValueError):
                     continue
             self._dev_daily = daily
-            try:
-                self._dev_t = float(stored.get("dev_t") or 0.0)
-            except (TypeError, ValueError):
-                self._dev_t = 0.0
 
     def _daily_state(self) -> dict[str, Any]:
         return {
@@ -344,6 +377,68 @@ class SmartEmsCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "dev_t": self._dev_t,
         }
 
+    async def _async_persist_daily(self) -> None:
+        """Tageszähler regelmäßig schreiben, dazwischen den Final-Write vormerken.
+
+        Alle STORAGE_SAVE_INTERVAL Sekunden wird direkt gespeichert. In den Polls
+        dazwischen hält async_delay_save den aktuellen Stand für den Final-Write
+        beim Herunterfahren bereit. So gehen bei einem Absturz oder Stromausfall
+        höchstens STORAGE_SAVE_INTERVAL Sekunden verloren.
+        """
+        now_t = time.time()
+        if now_t - self._store_saved_t >= STORAGE_SAVE_INTERVAL:
+            self._store_saved_t = now_t
+            await self._store.async_save(self._daily_state())
+        else:
+            self._store.async_delay_save(self._daily_state, STORAGE_SAVE_INTERVAL)
+
+    async def async_shutdown(self) -> None:
+        """Beim Entladen (Reload, Optionen, Reauth) den letzten Stand sichern.
+
+        Sonst lädt der neue Coordinator nach einem Reload einen veralteten
+        Speicherstand und die Tageszähler springen zurück.
+        """
+        await super().async_shutdown()
+        if self._store_loaded:
+            await self._store.async_save(self._daily_state())
+
+    # -------------------- Batterie-Tageszähler --------------------
+
+    def _bat_interval_factor(self, point_t: Any, iv: Any) -> float | None:
+        """Faktor, mit dem bcWh/bdWh eines neuen Stream-Punkts zählen.
+
+        bcWh/bdWh decken das Intervall iv des Punkts ab. Liegen zwischen zwei
+        abgefragten Punkten mehr als iv Sekunden — weil der Stream seltener
+        aktualisiert oder ein Poll einen Punkt verpasst —, wurde diese Zeit
+        bisher nicht mitgezählt (Batterie-Tageswerte ~2/3 zu niedrig, Issue #3).
+        Daher auf den tatsächlichen Abstand zum vorigen Punkt hochrechnen.
+
+        - Kein vorheriger Punkt oder Zeitstempel nicht lesbar → 1.0 (wie bisher)
+        - Lücke größer als max(3 * iv, 30 s) (Neustart, Ausfall) → 1.0: über
+          längere Ausfälle wird nicht hochgerechnet, analog zur Netzenergie
+        - Punkt älter als der vorige → None (nicht zählen, kein Doppelzählen)
+        """
+        try:
+            iv_s = float(iv)
+        except (TypeError, ValueError):
+            iv_s = 0.0
+        if iv_s <= 0:
+            iv_s = (
+                self.update_interval.total_seconds()
+                if self.update_interval
+                else DEFAULT_SCAN
+            )
+        prev = _parse_stream_ts(self._bat_last_t)
+        cur = _parse_stream_ts(point_t)
+        if prev is None or cur is None:
+            return 1.0
+        dt_s = cur - prev
+        if dt_s <= 0:
+            return None
+        if dt_s <= max(3 * iv_s, 30.0):
+            return dt_s / iv_s
+        return 1.0
+
     # -------------------- Geräte-Tageszähler --------------------
 
     def _apply_device_daily(
@@ -360,6 +455,14 @@ class SmartEmsCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         - Zuwachs größer als DEVICE_MAX_POWER_W über die verstrichene Zeit →
           Rücksprung auf den Gesamtstand nach einem Ausreißer (sonst landet der
           komplette Lebenszähler als Tagesverbrauch in der Statistik)
+
+        Die verstrichene Zeit zählt je Zähler ab seiner letzten Änderung ("t"),
+        nicht ab dem letzten Poll: Grob auflösende Zähler (z. B. ABB B23 über KNX
+        in 1-kWh-Schritten) springen nur alle paar Minuten, dann aber um einen
+        Betrag, der in 10 s unplausibel wäre (Issue #3). Nach einem Rücksprung
+        nach unten ist "t" None — der nächste Anstieg wird dann wie ein einzelnes
+        Poll-Intervall geprüft, damit ein Rücksprung auf den Gesamtstand nach
+        einer längeren 0-Phase weiterhin verworfen wird.
         """
         if today != self._dev_day:
             self._dev_day = today
@@ -370,11 +473,7 @@ class SmartEmsCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if self.update_interval
             else DEFAULT_SCAN
         )
-        # Gegen die real verstrichene Zeit prüfen, damit ein verzögerter Poll oder
-        # eine Lücke durch Neustart/Ausfall den echten Zuwachs nicht verwirft
-        elapsed = now_t - self._dev_t if self._dev_t > 0 else interval_s
-        elapsed = min(max(elapsed, 3 * interval_s, 30.0), DEVICE_MAX_GAP_S)
-        max_delta = DEVICE_MAX_POWER_W * elapsed / 3600
+        min_elapsed = max(3 * interval_s, 30.0)
         self._dev_t = now_t
         for dev in devices:
             if not isinstance(dev, dict):
@@ -390,12 +489,24 @@ class SmartEmsCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 except (TypeError, ValueError):
                     continue
                 state = self._dev_daily.setdefault(
-                    f"{dev_id}:{src}", {"total": None, "today": 0.0}
+                    f"{dev_id}:{src}", {"total": None, "today": 0.0, "t": now_t}
                 )
                 last = state["total"]
-                if last is not None:
+                if last is None:
+                    state["t"] = now_t
+                elif total != last:
                     delta = total - last
-                    if 0.0 <= delta <= max_delta:
+                    changed_t = state.get("t")
+                    if delta < 0:
+                        # Zählerreset oder Ausreißer nach unten → nur Resync
+                        accepted = False
+                        state["t"] = None
+                    else:
+                        elapsed = now_t - changed_t if changed_t else min_elapsed
+                        elapsed = min(max(elapsed, min_elapsed), DEVICE_MAX_GAP_S)
+                        accepted = delta <= DEVICE_MAX_POWER_W * elapsed / 3600
+                        state["t"] = now_t
+                    if accepted:
                         state["today"] = (state["today"] or 0.0) + delta
                     else:
                         _LOGGER.debug(
@@ -713,14 +824,24 @@ class SmartEmsCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self._bat_last_t = None
             point_t = data.get("t")
             if point_t is not None and point_t != self._bat_last_t:
-                self._bat_charge_wh += (data.get("bcWh") or 0.0)
-                self._bat_discharge_wh += (data.get("bdWh") or 0.0)
-                self._bat_last_t = point_t
+                factor = self._bat_interval_factor(point_t, data.get("iv"))
+                if factor != 1.0:
+                    _LOGGER.debug(
+                        "Battery point t=%s (prev %s, iv=%s): interval factor %s",
+                        point_t,
+                        self._bat_last_t,
+                        data.get("iv"),
+                        "skip" if factor is None else f"{factor:.2f}",
+                    )
+                if factor is not None:
+                    self._bat_charge_wh += (data.get("bcWh") or 0.0) * factor
+                    self._bat_discharge_wh += (data.get("bdWh") or 0.0) * factor
+                    self._bat_last_t = point_t
             data["stat_bat_charge"] = self._bat_charge_wh
             data["stat_bat_discharge"] = self._bat_discharge_wh
 
-            # Tageszähler verzögert persistieren (überleben Neustart/Reload)
-            self._store.async_delay_save(self._daily_state, STORAGE_SAVE_DELAY)
+            # Tageszähler persistieren (überleben Neustart/Reload)
+            await self._async_persist_daily()
 
             return data
 
